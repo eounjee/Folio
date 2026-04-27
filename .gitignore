@@ -1,0 +1,13 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+data/analyses.db
+data/cache/*
+data/*.pkl
+docs_cache/
+!data/cache/.gitkeep
+.DS_Store
+.streamlit/secrets.toml
