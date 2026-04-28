@@ -137,10 +137,8 @@ def _enrich_from_dart(snap: CompanySnapshot, api_key: str) -> None:
 
     if fs_list:
         all_fs = pd.concat(fs_list, ignore_index=True)
-        # 손익: CIS(연결 포괄손익) 우선, 없으면 IS(별도 손익)
-        snap.income_statement = _pivot_fs(all_fs, "CIS")
-        if snap.income_statement is None or snap.income_statement.empty:
-            snap.income_statement = _pivot_fs(all_fs, "IS")
+        # 손익: IS + CIS 병합 — 회사마다 매출/영업이익을 IS 또는 CIS 어느 한쪽에만 둠
+        snap.income_statement = _merge_income(all_fs)
         snap.balance_sheet = _pivot_fs(all_fs, "BS")
         snap.cash_flow = _pivot_fs(all_fs, "CF")
         snap.raw["dart_fs_raw"] = True
@@ -188,27 +186,35 @@ def _compute_kr_ttm(annual_fs: pd.DataFrame, quarter_fs_list: list) -> dict:
     """
     out = {"revenue": None, "operating_income": None, "net_income": None, "period_label": None}
 
-    # CIS or IS 둘 중 사용 가능한 것
-    for sj in ("CIS", "IS"):
-        annual_pivot = _pivot_fs(annual_fs, sj)
-        if annual_pivot is not None and not annual_pivot.empty:
-            break
-    else:
+    annual_pivot = _merge_income(annual_fs)
+    if annual_pivot is None or annual_pivot.empty:
         return out
 
     cols = sorted(annual_pivot.columns, reverse=True)
     if not cols:
         return out
-    latest_fy = cols[0]
-    prev_fy = cols[1] if len(cols) > 1 else None
 
     rev_row = _find_row(annual_pivot, ["매출액", "수익(매출액)", "영업수익", "매출"])
-    op_row = _find_row(annual_pivot, ["영업이익", "영업이익(손실)"])
-    net_row = _find_row(annual_pivot, ["당기순이익", "당기순이익(손실)", "당기순손익", "순이익"])
+    op_row = _find_row(annual_pivot, ["영업이익(손실)", "영업이익"])
+    net_row = _find_row(annual_pivot, ["당기순이익(손실)", "당기순이익", "당기순손익", "순이익"])
 
-    fy_rev = float(rev_row.get(latest_fy)) if rev_row is not None and pd.notna(rev_row.get(latest_fy)) else None
-    fy_op = float(op_row.get(latest_fy)) if op_row is not None and pd.notna(op_row.get(latest_fy)) else None
-    fy_net = float(net_row.get(latest_fy)) if net_row is not None and pd.notna(net_row.get(latest_fy)) else None
+    def _latest_value(row):
+        """가장 최근 연도부터 보면서 NaN이 아닌 첫 값 + 그 연도를 반환."""
+        if row is None:
+            return None, None
+        for c in cols:
+            v = row.get(c)
+            if pd.notna(v):
+                try:
+                    return float(v), c
+                except (TypeError, ValueError):
+                    continue
+        return None, None
+
+    fy_rev, rev_year = _latest_value(rev_row)
+    fy_op, _ = _latest_value(op_row)
+    fy_net, net_year = _latest_value(net_row)
+    latest_fy = rev_year or net_year or cols[0]
 
     out["revenue"] = fy_rev
     out["operating_income"] = fy_op
@@ -237,12 +243,11 @@ def _compute_kr_ttm(annual_fs: pd.DataFrame, quarter_fs_list: list) -> dict:
     if int(latest_fy) >= int(latest_year):
         return out
 
-    def _ttm_from(sj_value, account_names, fy_val):
-        if fy_val is None:
-            return None
-        cur_pivot = _pivot_fs(cur_q, sj_value)
-        prior_pivot = _pivot_fs(prior_q, sj_value)
-        if cur_pivot is None or prior_pivot is None:
+    cur_pivot = _merge_income(cur_q)
+    prior_pivot = _merge_income(prior_q)
+
+    def _ttm_from(account_names, fy_val):
+        if fy_val is None or cur_pivot is None or prior_pivot is None:
             return None
         cur_row = _find_row(cur_pivot, account_names)
         prior_row = _find_row(prior_pivot, account_names)
@@ -259,10 +264,9 @@ def _compute_kr_ttm(annual_fs: pd.DataFrame, quarter_fs_list: list) -> dict:
             return None
         return fy_val + cur_v - prior_v
 
-    sj = "CIS" if _pivot_fs(cur_q, "CIS") is not None else "IS"
-    rev_ttm = _ttm_from(sj, ["매출액", "수익(매출액)", "영업수익"], fy_rev)
-    op_ttm = _ttm_from(sj, ["영업이익", "영업이익(손실)"], fy_op)
-    net_ttm = _ttm_from(sj, ["당기순이익", "당기순이익(손실)", "당기순손익"], fy_net)
+    rev_ttm = _ttm_from(["매출액", "수익(매출액)", "영업수익"], fy_rev)
+    op_ttm = _ttm_from(["영업이익", "영업이익(손실)"], fy_op)
+    net_ttm = _ttm_from(["당기순이익(손실)", "당기순이익", "당기순손익"], fy_net)
 
     if rev_ttm is not None:
         out["revenue"] = rev_ttm
@@ -273,6 +277,31 @@ def _compute_kr_ttm(annual_fs: pd.DataFrame, quarter_fs_list: list) -> dict:
     out["period_label"] = f"TTM ({latest_year}{latest_label})"
 
     return out
+
+
+def _merge_income(all_fs: pd.DataFrame) -> Optional[pd.DataFrame]:
+    """IS + CIS pivot을 병합. 같은 항목명 충돌 시 IS 우선(더 표준).
+
+    이유: 회사마다 매출액/영업이익은 IS 또는 CIS 어느 한 곳에만 있음.
+    삼성전자 = IS, SK하이닉스 = CIS. 둘 다 살려야 함.
+    """
+    is_pivot = _pivot_fs(all_fs, "IS")
+    cis_pivot = _pivot_fs(all_fs, "CIS")
+    if is_pivot is None and cis_pivot is None:
+        return None
+    if is_pivot is None:
+        return cis_pivot
+    if cis_pivot is None:
+        return is_pivot
+    # CIS의 행 중 IS에 없는 것만 추가
+    new_rows = cis_pivot.loc[~cis_pivot.index.isin(is_pivot.index)]
+    if new_rows.empty:
+        return is_pivot
+    # 컬럼 정렬 통일
+    common_cols = sorted(set(is_pivot.columns) | set(new_rows.columns), reverse=True)
+    is_pivot = is_pivot.reindex(columns=common_cols)
+    new_rows = new_rows.reindex(columns=common_cols)
+    return pd.concat([is_pivot, new_rows])
 
 
 def _pivot_fs(df: pd.DataFrame, sj_div: str) -> Optional[pd.DataFrame]:
@@ -293,15 +322,68 @@ def _pivot_fs(df: pd.DataFrame, sj_div: str) -> Optional[pd.DataFrame]:
 
 
 def _compute_multiples(snap: CompanySnapshot) -> None:
-    """시가총액만 보장하고, PER/PBR/ROE 자체 계산은 valuation 분석 단계로 위임."""
+    """시가총액만 보장하고, PER/PBR/ROE 자체 계산은 valuation 단계로 위임.
+
+    Fallback 순서:
+      1) FDR listing의 Marcap (이미 fetch에서 시도)
+      2) current_price × shares_outstanding (둘 다 있을 때)
+      3) yfinance ticker.KS / .KQ → marketCap, sharesOutstanding
+    """
     if snap.market_cap is None and snap.current_price and snap.shares_outstanding:
         snap.market_cap = snap.current_price * snap.shares_outstanding
 
+    if snap.market_cap is not None:
+        return
+
+    # yfinance fallback (KRX 다운 시)
+    try:
+        import yfinance as yf
+        for suffix in (".KS", ".KQ"):
+            try:
+                info = yf.Ticker(f"{snap.ticker}{suffix}").info or {}
+            except Exception:
+                continue
+            mcap = info.get("marketCap")
+            shares = info.get("sharesOutstanding")
+            price = info.get("currentPrice") or info.get("regularMarketPrice")
+            if mcap:
+                snap.market_cap = float(mcap)
+                if shares and not snap.shares_outstanding:
+                    snap.shares_outstanding = float(shares)
+                if price and not snap.current_price:
+                    snap.current_price = float(price)
+                return
+    except Exception:
+        pass
+
 
 def _find_row(df: pd.DataFrame, names: list[str]):
+    """후보 이름들에서 '가장 최근 연도에 값이 있는' 행을 우선 반환.
+
+    같은 회사가 옛/신 명칭(예: '당기순이익(손실)' vs '당기순이익')을 동시에 갖고,
+    옛 명칭에는 과거 데이터, 신 명칭에는 최근 데이터가 들어 있는 경우가 많음.
+    → 정렬 키: (최근 non-NaN 연도, non-NaN 개수). 둘 다 큰 값 우선.
+    """
     if df is None:
         return None
+    best_row = None
+    best_key = (-1, -1)
     for n in names:
         if n in df.index:
-            return df.loc[n]
-    return None
+            row = df.loc[n]
+            if isinstance(row, pd.DataFrame):
+                row = row.iloc[0]
+            non_na = row.dropna()
+            if non_na.empty:
+                continue
+            # 컬럼이 연도 정수일 가능성 + 문자열 가능성 둘 다 처리
+            try:
+                latest_year = max(int(c) for c in non_na.index)
+            except (TypeError, ValueError):
+                latest_year = -1
+            count = int(non_na.shape[0])
+            key = (latest_year, count)
+            if key > best_key:
+                best_key = key
+                best_row = row
+    return best_row
