@@ -475,6 +475,9 @@ def search_all(query: str, limit: int = 30) -> list[SearchHit]:
             if len(hits) >= limit:
                 break
 
+    # ---- KR 가격 보강 (KRX listing이 없거나 가격이 빈 경우 yfinance batch) ----
+    _enrich_kr_prices_via_yfinance(hits)
+
     # ---- US: yfinance Search 보조 (DB가 비었거나 부족할 때) ----
     if not has_hangul and len(hits) < limit:
         try:
@@ -555,6 +558,65 @@ def try_direct_ticker(query: str) -> Optional[SearchHit]:
         )
     except Exception:
         return None
+
+
+def _enrich_kr_prices_via_yfinance(hits: list) -> None:
+    """KR hit 중 가격이 비어있는 종목들을 yfinance batch로 한 번에 채움.
+
+    KRX 사이트 다운 등으로 _kr_listing_cached가 None일 때 사용.
+    .KS (KOSPI) + .KQ (KOSDAQ) 두 suffix를 모두 시도.
+    """
+    targets = [h for h in hits if h.region == "KR" and h.current_price is None]
+    if not targets:
+        return
+    # 너무 많은 호출은 느려지므로 상위 10개만
+    targets = targets[:10]
+
+    try:
+        import yfinance as yf
+    except Exception:
+        return
+
+    symbols: list[str] = []
+    for h in targets:
+        # 시장이 명확하면 그 suffix만, 아니면 둘 다 시도
+        if h.market == "KOSPI":
+            symbols.append(f"{h.ticker}.KS")
+        elif h.market == "KOSDAQ":
+            symbols.append(f"{h.ticker}.KQ")
+        else:
+            symbols.append(f"{h.ticker}.KS")
+            symbols.append(f"{h.ticker}.KQ")
+
+    try:
+        data = yf.download(symbols, period="2d", progress=False,
+                           group_by="ticker", threads=True, auto_adjust=False)
+    except Exception:
+        return
+
+    def _last_close(sym: str):
+        try:
+            if len(symbols) == 1:
+                close = data["Close"]
+            else:
+                close = data[sym]["Close"]
+            close = close.dropna()
+            if close.empty:
+                return None
+            return float(close.iloc[-1])
+        except Exception:
+            return None
+
+    for h in targets:
+        for suffix in (".KS", ".KQ"):
+            sym = f"{h.ticker}{suffix}"
+            if sym in symbols:
+                price = _last_close(sym)
+                if price:
+                    h.current_price = price
+                    if h.market in (None, "KR"):
+                        h.market = "KOSPI" if suffix == ".KS" else "KOSDAQ"
+                    break
 
 
 def is_exact_match(query: str) -> bool:
